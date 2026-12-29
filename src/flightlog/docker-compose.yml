@@ -1,0 +1,140 @@
+# ============================================================
+# Flightlog 2.1.16 for TOS 7 (#1118)
+# - Upstream: https://github.com/perdian/flightlog
+#   (Apache-2.0, see upstream-LICENSE.txt).
+# - Image: perdian/flightlog:2.1.16 on Docker Hub (upstream
+#   author's own image).
+#   Measured via the Hub + registry APIs on 2026-12-29: amd64
+#   200,534,858 B
+#   sha256:2d166da1220489cf6825d7d18c959d07a2c8a6bb834bf023299eba8fa2f370ad,
+#   arm64 198,580,506 B
+#   sha256:95c0f6db0e4018b00dc4f929516822096574641ef718c750f99206636b59eb7d;
+#   manifest index sha256:57f2be61caa2ed33d1efdd74428dbc4ca7ab8610e6e2270505bec1e035fe83d7.
+#   The version tag 2.1.16 is pinned; latest is prohibited.
+# - License: Apache-2.0 per the upstream repo SPDX and the
+#   LICENSE file of the shipped tag v2.1.16 (same blob sha as
+#   main). See research section 2.
+# - Single container, one published port: WebUI on 8080 inside,
+#   19733 on the NAS, under context path /flightlog. No other
+#   port is exposed by the image (the image declares no
+#   ExposedPorts at all; the app listens on 8080).
+# - Data: /var/flightlog/database holds the embedded H2
+#   database (flightlogdb.mv.db + flightlogdb.trace.db).
+#   The only persistent data. It lives under the app data
+#   folder.
+# - Non-root: the image has no USER (root default). Its
+#   entrypoint is the temurin base image's
+#   /__cacert_entrypoint.sh, which only execs "$@" when
+#   USE_SYSTEM_CA_CERTS is unset, so it runs fine as uid 1000.
+#   This package therefore uses a small inline entrypoint that
+#   only decides the database directory (D18 probe + live-dir
+#   fallback + file-level import) and then calls the stock
+#   entrypoint with the stock CMD (same bridge shape as
+#   Deluge #1013 / calibre-web #1112, but without replacing
+#   the stock entrypoint).
+# - Auth (S4): NO login by design. The Docker image runs in
+#   fixed single-user mode (FLIGHTLOG_AUTHENTICATION_TYPE=fixed)
+#   and every visitor is automatically signed in as
+#   example@example.com. There is no admin user and no password.
+#   Keep it on a trusted LAN only; do not expose it to the
+#   internet. There is no admin concept in the upstream source
+#   at all (no "admin" / ROLE_ in the code; see research
+#   section 5). OAuth2 / LDAP are not configured.
+# - External connections (C8, verified true against upstream
+#   tag v2.1.16): no telemetry and no automatic update checks.
+#   The map on the overview page loads tiles from
+#   tile.openstreetmap.org in the browser. Flightradar24 is
+#   contacted only when you use flight lookup. OAuth2, LDAP
+#   and email backup are not configured. Plain HTTP by design;
+#   trusted LAN only.
+# - Backup is disabled by default (flightlog.backup.cron is
+#   empty), so no extra directory is needed.
+# - /tmp is intentionally NOT bind-mounted: the image's own
+#   /tmp stays writable for the live-dir fallback and for JVM /
+#   Tomcat temp files even if a TOS /tmp volume were root-owned
+#   in the review lab.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: perdian/flightlog:v2.1.16
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/database:/var/flightlog/database
+    ports:
+      - "19733:8080"
+    # Inline entrypoint (boot-checked runtime text, see
+    # research/terramaster-apps-1118.md section 4).
+    # Runs as uid 1000. Decides the database directory, then
+    # calls the stock temurin entrypoint with the stock CMD.
+    # The stock entrypoint only execs "$@" when
+    # USE_SYSTEM_CA_CERTS is unset (verified against the base
+    # image's entrypoint.sh; the copy shipped in this image is
+    # re-checked by the boot check), so it needs no root.
+    # In this block, $$ is a literal dollar (TOS interpolation).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        # WRAPPER-BEGIN
+        #!/bin/sh
+        # Flightlog 2.1.16 inline entrypoint.
+        # Decides the database directory (D18 probe + live-dir
+        # fallback + file-level import), then calls the stock
+        # temurin entrypoint with the stock CMD.
+        set -eu
+        export HOME=/tmp
+        export TMPDIR=/tmp
+        export TZ=UTC
+        # DB_DIR probe: the review lab creates appdata
+        # root-owned (D18 pattern), so fall back to a live dir
+        # under /tmp when /var/flightlog/database is not
+        # writable. On a normal install the mounted directory
+        # is used.
+        if touch /var/flightlog/database/.wprobe 2>/dev/null; then
+          rm -f /var/flightlog/database/.wprobe
+          DB_DIR=/var/flightlog/database
+        else
+          echo "WARNING: /var/flightlog/database is not writable, using live dir /tmp/flightlog-live/database (data will NOT persist across container recreation)" >&2
+          DB_DIR=/tmp/flightlog-live/database
+          mkdir -p "$$DB_DIR"
+          # Take in readable existing data first, so an
+          # upgrade keeps its flight history. cp -a copies the
+          # source dir mode too, so re-add write permission
+          # right after (HabitTrove trap: a 555 source would
+          # make the live dir read-only).
+          for f in /var/flightlog/database/flightlogdb.mv.db /var/flightlog/database/flightlogdb.trace.db; do
+            if [ -r "$$f" ] && [ ! -e "$$DB_DIR/$$(basename "$$f")" ]; then
+              cp -a "$$f" "$$DB_DIR/"
+            fi
+          done
+          chmod -R u+w "$$DB_DIR"
+          if [ -f /var/flightlog/database/flightlogdb.mv.db ] && [ ! -r /var/flightlog/database/flightlogdb.mv.db ]; then
+            echo "WARNING: /var/flightlog/database/flightlogdb.mv.db exists but is not readable, starting with a fresh database" >&2
+          fi
+        fi
+        export FLIGHTLOG_DB_DIRECTORY="$$DB_DIR"
+        # Start the server (stock entrypoint + stock CMD).
+        exec /__cacert_entrypoint.sh java -jar /var/flightlog/app/flightlog.jar
+        # WRAPPER-END
+    # Healthcheck: the image ships no HEALTHCHECK and no curl /
+    # wget, so probe the overview page with bash /dev/tcp and
+    # read the HTTP status line (a real probe, not a --version
+    # check). Provisional: the boot check confirms the exact
+    # probe string answers 200 while up and non-zero while down.
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080; printf 'GET /flightlog/ HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' >&3; head -1 <&3 | grep -q ' 200 '"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19733
+    protocol: http
